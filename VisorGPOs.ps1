@@ -1,25 +1,9 @@
-# Requiere módulo GroupPolicy
-# Instalar con: Install-WindowsFeature RSATClient-AD-PowerShell
-# O desde Configuración > Aplicaciones > Características opcionales > RSAT
+# Visor de GPOs sin dependencias de RSAT
+# Creado por Jules
+# Versión 2.0 - 2024
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-
-# Cargar módulo
-try {
-    Import-Module GroupPolicy -ErrorAction Stop
-} catch {
-    [System.Windows.Forms.MessageBox]::Show(
-        "Error: No se pudo cargar el módulo GroupPolicy.`n`n" +
-        "Instale RSAT con:`n" +
-        "Install-WindowsFeature RSATClient-AD-PowerShell`n`n" +
-        "O desde: Configuración > Aplicaciones > Características opcionales > RSAT",
-        "Error de Módulo",
-        [System.Windows.Forms.MessageBoxButtons]::OK,
-        [System.Windows.Forms.MessageBoxIcon]::Error
-    )
-    exit
-}
 
 # Crear formulario principal
 $form = New-Object System.Windows.Forms.Form
@@ -100,24 +84,20 @@ $tabComputer = New-Object System.Windows.Forms.TabPage
 $tabComputer.Text = "Configuraciones de Equipo"
 $tabControl.Controls.Add($tabComputer)
 
-$textBoxComputer = New-Object System.Windows.Forms.RichTextBox
-$textBoxComputer.Dock = [System.Windows.Forms.DockStyle]::Fill
-$textBoxComputer.Font = New-Object System.Drawing.Font("Consolas", 9)
-$textBoxComputer.ReadOnly = $true
-$textBoxComputer.BackColor = [System.Drawing.Color]::White
-$tabComputer.Controls.Add($textBoxComputer)
+$treeViewComputer = New-Object System.Windows.Forms.TreeView
+$treeViewComputer.Dock = [System.Windows.Forms.DockStyle]::Fill
+$treeViewComputer.Font = New-Object System.Drawing.Font("Consolas", 9)
+$tabComputer.Controls.Add($treeViewComputer)
 
 # Tab de Configuraciones de Usuario
 $tabUser = New-Object System.Windows.Forms.TabPage
 $tabUser.Text = "Configuraciones de Usuario"
 $tabControl.Controls.Add($tabUser)
 
-$textBoxUser = New-Object System.Windows.Forms.RichTextBox
-$textBoxUser.Dock = [System.Windows.Forms.DockStyle]::Fill
-$textBoxUser.Font = New-Object System.Drawing.Font("Consolas", 9)
-$textBoxUser.ReadOnly = $true
-$textBoxUser.BackColor = [System.Drawing.Color]::White
-$tabUser.Controls.Add($textBoxUser)
+$treeViewUser = New-Object System.Windows.Forms.TreeView
+$treeViewUser.Dock = [System.Windows.Forms.DockStyle]::Fill
+$treeViewUser.Font = New-Object System.Drawing.Font("Consolas", 9)
+$tabUser.Controls.Add($treeViewUser)
 
 # Tab de Enlaces
 $tabLinks = New-Object System.Windows.Forms.TabPage
@@ -170,12 +150,52 @@ function Load-GPOs {
     $statusLabel.ForeColor = [System.Drawing.Color]::Blue
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
     $listBox.Items.Clear()
-    
+
     try {
-        $global:allGPOs = Get-GPO -All -ErrorAction Stop | Sort-Object DisplayName
+        # Obtener el dominio actual
+        try {
+            $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain()
+            $domainDN = "DC=" + $domain.Name.Replace(".", ",DC=")
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("No se pudo detectar el dominio. Asegúrate de que estás en un equipo unido a un dominio.", "Error de Dominio", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            return
+        }
+
+        # Buscar GPOs en Active Directory
+        $searcher = New-Object System.DirectoryServices.DirectorySearcher
+        $searcher.SearchRoot = "LDAP://CN=Policies,CN=System,$domainDN"
+        $searcher.Filter = "(objectClass=groupPolicyContainer)"
+        $searcher.PageSize = 1000
+        $searcher.PropertiesToLoad.AddRange(@("displayName", "cn", "whenCreated", "whenChanged", "gPCFileSysPath", "flags", "description"))
+
+        $results = $searcher.FindAll()
+
+        $global:allGPOs = @()
+        foreach ($result in $results) {
+            $gpo = [PSCustomObject]@{
+                DisplayName = $result.Properties["displayname"][0]
+                Id = $result.Properties["cn"][0]
+                CreationTime = $result.Properties["whencreated"][0]
+                ModificationTime = $result.Properties["whenchanged"][0]
+                SysVolPath = $result.Properties["gpcfilesyspath"][0]
+                GpoStatus = switch ($result.Properties["flags"][0]) {
+                    0 { "Habilitada" }
+                    1 { "Config. de usuario deshabilitada" }
+                    2 { "Config. de equipo deshabilitada" }
+                    3 { "Deshabilitada" }
+                    default { "Desconocido" }
+                }
+                Description = if ($result.Properties.Contains("description")) { $result.Properties["description"][0] } else { "" }
+            }
+            $global:allGPOs += $gpo
+        }
+
+        $global:allGPOs = $global:allGPOs | Sort-Object DisplayName
+
         foreach ($gpo in $global:allGPOs) {
             $listBox.Items.Add($gpo.DisplayName)
         }
+
         $statusLabel.Text = "Total: $($global:allGPOs.Count) GPOs cargadas"
         $statusLabel.ForeColor = [System.Drawing.Color]::Green
     } catch {
@@ -203,7 +223,7 @@ function Add-FormattedText {
         [System.Drawing.Color]$Color = [System.Drawing.Color]::Black,
         [bool]$Bold = $false
     )
-    
+
     $start = $RichTextBox.TextLength
     $RichTextBox.AppendText($Text)
     $RichTextBox.SelectionStart = $start
@@ -218,195 +238,89 @@ function Add-FormattedText {
 # Función para mostrar información de GPO
 function Show-GPOInfo {
     param($gpoName)
-    
+
     if (-not $gpoName) {
         $textBoxGeneral.Clear()
-        $textBoxComputer.Clear()
-        $textBoxUser.Clear()
+        $treeViewComputer.Nodes.Clear()
+        $treeViewUser.Nodes.Clear()
         $textBoxLinks.Clear()
-        $buttonExportHTML.Enabled = $false
-        $buttonExportXML.Enabled = $false
         return
     }
-    
+
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
-    
+
     try {
-        $gpo = Get-GPO -Name $gpoName -ErrorAction Stop
+        $gpo = $global:allGPOs | Where-Object { $_.DisplayName -eq $gpoName }
         $global:currentGPO = $gpo
-        
-        # Obtener reporte XML
-        $report = Get-GPOReport -Name $gpoName -ReportType Xml -ErrorAction Stop
-        [xml]$xml = $report
-        
+
         # ========== INFORMACIÓN GENERAL ==========
         $textBoxGeneral.Clear()
         Add-FormattedText -RichTextBox $textBoxGeneral -Text "═══════════════════════════════════════════════════════`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
         Add-FormattedText -RichTextBox $textBoxGeneral -Text "           INFORMACIÓN GENERAL DE LA GPO`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
         Add-FormattedText -RichTextBox $textBoxGeneral -Text "═══════════════════════════════════════════════════════`n`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-        
+
         Add-FormattedText -RichTextBox $textBoxGeneral -Text "Nombre: " -Color [System.Drawing.Color]::Black -Bold $true
         $textBoxGeneral.AppendText("$($gpo.DisplayName)`n")
-        
+
         Add-FormattedText -RichTextBox $textBoxGeneral -Text "ID (GUID): " -Color [System.Drawing.Color]::Black -Bold $true
         $textBoxGeneral.AppendText("$($gpo.Id)`n")
-        
+
         Add-FormattedText -RichTextBox $textBoxGeneral -Text "Estado: " -Color [System.Drawing.Color]::Black -Bold $true
-        $statusColor = if ($gpo.GpoStatus -eq "AllSettingsEnabled") { [System.Drawing.Color]::Green } else { [System.Drawing.Color]::Orange }
+        $statusColor = if ($gpo.GpoStatus -eq "Habilitada") { [System.Drawing.Color]::Green } else { [System.Drawing.Color]::Orange }
         Add-FormattedText -RichTextBox $textBoxGeneral -Text "$($gpo.GpoStatus)`n" -Color $statusColor
-        
+
         Add-FormattedText -RichTextBox $textBoxGeneral -Text "Creado: " -Color [System.Drawing.Color]::Black -Bold $true
         $textBoxGeneral.AppendText("$($gpo.CreationTime)`n")
-        
+
         Add-FormattedText -RichTextBox $textBoxGeneral -Text "Modificado: " -Color [System.Drawing.Color]::Black -Bold $true
         $textBoxGeneral.AppendText("$($gpo.ModificationTime)`n")
-        
-        Add-FormattedText -RichTextBox $textBoxGeneral -Text "Modificado por: " -Color [System.Drawing.Color]::Black -Bold $true
-        $textBoxGeneral.AppendText("$($gpo.ModificationUser)`n`n")
-        
+
         # Descripción
         if ($gpo.Description) {
             Add-FormattedText -RichTextBox $textBoxGeneral -Text "Descripción:`n" -Color [System.Drawing.Color]::Black -Bold $true
             $textBoxGeneral.AppendText("$($gpo.Description)`n`n")
         }
-        
-        # ========== CONFIGURACIONES DE EQUIPO ==========
-        $textBoxComputer.Clear()
-        Add-FormattedText -RichTextBox $textBoxComputer -Text "═══════════════════════════════════════════════════════`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-        Add-FormattedText -RichTextBox $textBoxComputer -Text "     CONFIGURACIONES DE EQUIPO (COMPUTER)`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-        Add-FormattedText -RichTextBox $textBoxComputer -Text "═══════════════════════════════════════════════════════`n`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-        
-        $computerConfig = $xml.GPO.Computer
-        if ($computerConfig -and $computerConfig.ExtensionData -and $computerConfig.ExtensionData.Extension) {
-            $extensions = $computerConfig.ExtensionData.Extension
-            
-            # Políticas administrativas
-            $policies = $extensions | Where-Object { $_.Name -eq "Registry" }
-            if ($policies -and $policies.Policy) {
-                Add-FormattedText -RichTextBox $textBoxComputer -Text "📋 Políticas Administrativas:`n" -Color [System.Drawing.Color]::DarkGreen -Bold $true
-                $policyCount = 0
-                foreach ($policy in $policies.Policy) {
-                    if ($policy.State -and $policy.State -ne "NotConfigured") {
-                        $textBoxComputer.AppendText("  • $($policy.Name): $($policy.State)`n")
-                        $policyCount++
-                    }
-                }
-                if ($policyCount -eq 0) {
-                    $textBoxComputer.AppendText("  (Ninguna configurada)`n")
-                }
-                $textBoxComputer.AppendText("`n")
-            }
-            
-            # Configuraciones de seguridad
-            $security = $extensions | Where-Object { $_.Name -eq "Security" }
-            if ($security) {
-                Add-FormattedText -RichTextBox $textBoxComputer -Text "🔒 Configuraciones de Seguridad:`n" -Color [System.Drawing.Color]::DarkRed -Bold $true
-                $textBoxComputer.AppendText("  (Configuraciones de seguridad detectadas. Verifique el reporte XML/HTML para detalles completos)`n`n")
-            }
-            
-            # Scripts
-            $scripts = $extensions | Where-Object { $_.Name -eq "Scripts" }
-            if ($scripts -and $scripts.Script) {
-                Add-FormattedText -RichTextBox $textBoxComputer -Text "📜 Scripts:`n" -Color [System.Drawing.Color]::Purple -Bold $true
-                $scriptCount = 0
-                foreach ($script in $scripts.Script) {
-                    if ($script.Command) {
-                        $textBoxComputer.AppendText("  • $($script.Command)`n")
-                        $scriptCount++
-                    }
-                }
-                if ($scriptCount -eq 0) {
-                    $textBoxComputer.AppendText("  (Ninguno configurado)`n")
-                }
-                $textBoxComputer.AppendText("`n")
-            }
-            
-            # Otras extensiones
-            $otherExtensions = $extensions | Where-Object { $_.Name -notin @("Registry", "Security", "Scripts") }
-            if ($otherExtensions) {
-                Add-FormattedText -RichTextBox $textBoxComputer -Text "📦 Otras Extensiones:`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-                foreach ($ext in $otherExtensions) {
-                    $textBoxComputer.AppendText("  • $($ext.Name)`n")
-                }
-                $textBoxComputer.AppendText("`n")
-            }
+
+        # ========== CONFIGURACIONES ==========
+        $treeViewComputer.Nodes.Clear()
+        $treeViewUser.Nodes.Clear()
+
+        $policyFileUser = Join-Path $gpo.SysVolPath "User\Registry.pol"
+        if (Test-Path $policyFileUser) {
+            Parse-RegistryPol -Path $policyFileUser -TreeView $treeViewUser
         } else {
-            $textBoxComputer.AppendText("No hay configuraciones de equipo definidas.`n")
+            $treeViewUser.Nodes.Add("No hay configuraciones de usuario definidas.")
         }
-        
-        # ========== CONFIGURACIONES DE USUARIO ==========
-        $textBoxUser.Clear()
-        Add-FormattedText -RichTextBox $textBoxUser -Text "═══════════════════════════════════════════════════════`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-        Add-FormattedText -RichTextBox $textBoxUser -Text "     CONFIGURACIONES DE USUARIO (USER)`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-        Add-FormattedText -RichTextBox $textBoxUser -Text "═══════════════════════════════════════════════════════`n`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-        
-        $userConfig = $xml.GPO.User
-        if ($userConfig -and $userConfig.ExtensionData -and $userConfig.ExtensionData.Extension) {
-            $extensions = $userConfig.ExtensionData.Extension
-            
-            # Políticas administrativas
-            $policies = $extensions | Where-Object { $_.Name -eq "Registry" }
-            if ($policies -and $policies.Policy) {
-                Add-FormattedText -RichTextBox $textBoxUser -Text "📋 Políticas Administrativas:`n" -Color [System.Drawing.Color]::DarkGreen -Bold $true
-                $policyCount = 0
-                foreach ($policy in $policies.Policy) {
-                    if ($policy.State -and $policy.State -ne "NotConfigured") {
-                        $textBoxUser.AppendText("  • $($policy.Name): $($policy.State)`n")
-                        $policyCount++
-                    }
-                }
-                if ($policyCount -eq 0) {
-                    $textBoxUser.AppendText("  (Ninguna configurada)`n")
-                }
-                $textBoxUser.AppendText("`n")
-            }
-            
-            # Scripts
-            $scripts = $extensions | Where-Object { $_.Name -eq "Scripts" }
-            if ($scripts -and $scripts.Script) {
-                Add-FormattedText -RichTextBox $textBoxUser -Text "📜 Scripts:`n" -Color [System.Drawing.Color]::Purple -Bold $true
-                $scriptCount = 0
-                foreach ($script in $scripts.Script) {
-                    if ($script.Command) {
-                        $textBoxUser.AppendText("  • $($script.Command)`n")
-                        $scriptCount++
-                    }
-                }
-                if ($scriptCount -eq 0) {
-                    $textBoxUser.AppendText("  (Ninguno configurado)`n")
-                }
-                $textBoxUser.AppendText("`n")
-            }
-            
-            # Otras extensiones
-            $otherExtensions = $extensions | Where-Object { $_.Name -notin @("Registry", "Scripts") }
-            if ($otherExtensions) {
-                Add-FormattedText -RichTextBox $textBoxUser -Text "📦 Otras Extensiones:`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-                foreach ($ext in $otherExtensions) {
-                    $textBoxUser.AppendText("  • $($ext.Name)`n")
-                }
-                $textBoxUser.AppendText("`n")
-            }
+
+        $policyFileComputer = Join-Path $gpo.SysVolPath "Machine\Registry.pol"
+        if (Test-Path $policyFileComputer) {
+            Parse-RegistryPol -Path $policyFileComputer -TreeView $treeViewComputer
         } else {
-            $textBoxUser.AppendText("No hay configuraciones de usuario definidas.`n")
+            $treeViewComputer.Nodes.Add("No hay configuraciones de equipo definidas.")
         }
-        
+
         # ========== ENLACES Y PERMISOS ==========
         $textBoxLinks.Clear()
         Add-FormattedText -RichTextBox $textBoxLinks -Text "═══════════════════════════════════════════════════════`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
         Add-FormattedText -RichTextBox $textBoxLinks -Text "           ENLACES Y PERMISOS`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
         Add-FormattedText -RichTextBox $textBoxLinks -Text "═══════════════════════════════════════════════════════`n`n" -Color [System.Drawing.Color]::DarkBlue -Bold $true
-        
+
         # Enlaces
-        Add-FormattedText -RichTextBox $textBoxLinks -Text "🔗 Enlaces (Sites, Domains, OUs):`n" -Color [System.Drawing.Color]::DarkGreen -Bold $true
+        Add-FormattedText -RichTextBox $textBoxLinks -Text "🔗 Enlaces (OUs):`n" -Color [System.Drawing.Color]::DarkGreen -Bold $true
         try {
-            $links = Get-GPOReport -Name $gpoName -ReportType Xml | Select-String -Pattern '<LinksTo>.*?</LinksTo>' -AllMatches
-            if ($links -and $links.Matches.Count -gt 0) {
-                foreach ($link in $links.Matches) {
-                    $linkText = $link.Value -replace '<.*?>', ''
-                    if ($linkText.Trim()) {
-                        $textBoxLinks.AppendText("  • $($linkText.Trim())`n")
-                    }
+            $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain()
+            $domainDN = "DC=" + $domain.Name.Replace(".", ",DC=")
+            $searcher = New-Object System.DirectoryServices.DirectorySearcher
+            $searcher.SearchRoot = "LDAP://$domainDN"
+            $searcher.Filter = "(&(objectClass=organizationalUnit)(gplink=*[{$($gpo.Id)}]
+*))"
+            $searcher.PageSize = 1000
+            $searcher.PropertiesToLoad.Add("distinguishedName")
+            $links = $searcher.FindAll()
+
+            if ($links.Count -gt 0) {
+                foreach ($link in $links) {
+                    $textBoxLinks.AppendText("  • $($link.Properties['distinguishedname'][0])`n")
                 }
             } else {
                 $textBoxLinks.AppendText("  (No hay enlaces configurados)`n")
@@ -415,26 +329,27 @@ function Show-GPOInfo {
             $textBoxLinks.AppendText("  (Error al obtener enlaces: $($_.Exception.Message))`n")
         }
         $textBoxLinks.AppendText("`n")
-        
+
         # Permisos
         Add-FormattedText -RichTextBox $textBoxLinks -Text "👥 Permisos:`n" -Color [System.Drawing.Color]::DarkRed -Bold $true
         try {
-            $permissions = Get-GPPermissions -Name $gpoName -All -ErrorAction SilentlyContinue
-            if ($permissions) {
-                foreach ($perm in $permissions) {
-                    $textBoxLinks.AppendText("  • $($perm.Trustee.Name) ($($perm.Trustee.Sid)): $($perm.Permission)`n")
-                }
-            } else {
-                $textBoxLinks.AppendText("  (No se pudieron obtener permisos)`n")
+            $domain = [System.DirectoryServices.ActiveDirectory.Domain]::GetCurrentDomain()
+            $domainDN = "DC=" + $domain.Name.Replace(".", ",DC=")
+            $gpoPath = "LDAP://CN={$($gpo.Id)},CN=Policies,CN=System,$domainDN"
+            $gpoEntry = New-Object System.DirectoryServices.DirectoryEntry($gpoPath)
+            $acl = $gpoEntry.ObjectSecurity
+
+            foreach ($ace in $acl.Access) {
+                $sid = $ace.IdentityReference.Value
+                $account = (New-Object System.Security.Principal.SecurityIdentifier($sid)).Translate([System.Security.Principal.NTAccount]).Value
+                $permissions = $ace.ActiveDirectoryRights
+                $type = $ace.AccessControlType
+                $textBoxLinks.AppendText("  • $account : $permissions ($type)`n")
             }
         } catch {
             $textBoxLinks.AppendText("  (Error al obtener permisos: $($_.Exception.Message))`n")
         }
-        
-        # Habilitar botones de exportación
-        $buttonExportHTML.Enabled = $true
-        $buttonExportXML.Enabled = $true
-        
+
     } catch {
         $errorMsg = "Error al cargar información de la GPO: $($_.Exception.Message)"
         $textBoxGeneral.Clear()
@@ -449,7 +364,7 @@ function Show-GPOInfo {
 $searchBox.Add_TextChanged({
     $searchText = $searchBox.Text.ToLower()
     $listBox.Items.Clear()
-    
+
     if ([string]::IsNullOrWhiteSpace($searchText)) {
         foreach ($gpo in $global:allGPOs) {
             $listBox.Items.Add($gpo.DisplayName)
@@ -468,23 +383,129 @@ $searchBox.Add_TextChanged({
 $listBox.Add_SelectedIndexChanged({
     $selected = $listBox.SelectedItem
     Show-GPOInfo -gpoName $selected
+    $buttonExportHTML.Enabled = ($selected -ne $null)
+    $buttonExportXML.Enabled = ($selected -ne $null)
+})
+
+# Función para parsear archivos Registry.pol
+function Parse-RegistryPol {
+    param(
+        [string]$Path,
+        [System.Windows.Forms.TreeView]$TreeView
+    )
+
+    $TreeView.Nodes.Clear()
+
+    try {
+        # Formato de archivo: https://learn.microsoft.com/en-us/previous-versions/windows/desktop/policy/registry-policy-file-format
+        $fileBytes = [System.IO.File]::ReadAllBytes($Path)
+
+        # Validar cabecera PReg
+        $signature = [System.Text.Encoding]::ASCII.GetString($fileBytes, 0, 4)
+        if ($signature -ne "PReg") {
+            $TreeView.Nodes.Add("Error: Formato de archivo no válido.")
+            return
+        }
+
+        $reader = New-Object System.IO.BinaryReader(New-Object System.IO.MemoryStream($fileBytes))
+        $reader.BaseStream.Position = 8 # Omitir firma y versión
+
+        while ($reader.BaseStream.Position -lt $reader.BaseStream.Length) {
+            $openingBracket = [System.Text.Encoding]::Unicode.GetString($reader.ReadBytes(2))
+            if ($openingBracket -ne "[") { break }
+
+            $keyPath = ""
+            while (($char = [System.Text.Encoding]::Unicode.GetString($reader.ReadBytes(2))) -ne ";") {
+                $keyPath += $char
+            }
+
+            $valueName = ""
+            while (($char = [System.Text.Encoding]::Unicode.GetString($reader.ReadBytes(2))) -ne ";") {
+                $valueName += $char
+            }
+
+            $typeBytes = $reader.ReadBytes(4)
+            [Array]::Reverse($typeBytes) # Little-endian
+            $type = [System.BitConverter]::ToInt32($typeBytes, 0)
+
+            $sizeBytes = $reader.ReadBytes(4)
+            [Array]::Reverse($sizeBytes) # Little-endian
+            $size = [System.BitConverter]::ToInt32($sizeBytes, 0)
+
+            $dataBytes = $reader.ReadBytes($size)
+
+            $valueData = ""
+            switch ($type) {
+                1 { $valueData = [System.Text.Encoding]::Unicode.GetString($dataBytes).TrimEnd("`0") } # REG_SZ
+                2 { $valueData = [System.Text.Encoding]::Unicode.GetString($dataBytes).TrimEnd("`0") } # REG_EXPAND_SZ
+                4 { [Array]::Reverse($dataBytes); $valueData = "0x" + ([System.BitConverter]::ToInt32($dataBytes, 0)).ToString("X8") } # REG_DWORD
+                7 { $valueData = ($dataBytes | ForEach-Object { [System.Text.Encoding]::Unicode.GetString($_) }) -join " " } # REG_MULTI_SZ
+                11 { [Array]::Reverse($dataBytes); $valueData = ([System.BitConverter]::ToInt64($dataBytes, 0)) } # REG_QWORD
+                default { $valueData = "Tipo de dato no soportado ($type)" }
+            }
+
+            # Agregar al TreeView
+            $keyNodes = $keyPath.Split('\')
+            $currentNodeCollection = $TreeView.Nodes
+            $fullPath = ""
+
+            foreach ($nodeName in $keyNodes) {
+                $fullPath += $nodeName
+                $foundNode = $null
+                foreach ($node in $currentNodeCollection) {
+                    if ($node.Name -eq $fullPath) {
+                        $foundNode = $node
+                        break
+                    }
+                }
+
+                if ($foundNode) {
+                    $currentNodeCollection = $foundNode.Nodes
+                } else {
+                    $newNode = New-Object System.Windows.Forms.TreeNode($nodeName)
+                    $newNode.Name = $fullPath
+                    $currentNodeCollection.Add($newNode)
+                    $currentNodeCollection = $newNode.Nodes
+                }
+                 $fullPath += "\"
+            }
+
+            $valueNode = New-Object System.Windows.Forms.TreeNode("($valueName): $valueData")
+            $currentNodeCollection.Add($valueNode)
+
+            $closingBracket = [System.Text.Encoding]::Unicode.GetString($reader.ReadBytes(2))
+        }
+    } catch {
+        $TreeView.Nodes.Add("Error al parsear el archivo: $($_.Exception.Message)")
+    } finally {
+        if ($reader) { $reader.Close() }
+    }
+}
+
+
+# Evento para refrescar
+$buttonRefresh.Add_Click({
+    Load-GPOs
+    $searchBox.Clear()
+    $textBoxGeneral.Clear()
+    $treeViewComputer.Nodes.Clear()
+    $treeViewUser.Nodes.Clear()
+    $textBoxLinks.Clear()
+    $global:currentGPO = $null
 })
 
 # Evento para exportar HTML
 $buttonExportHTML.Add_Click({
-    if (-not $global:currentGPO) {
-        [System.Windows.Forms.MessageBox]::Show("Por favor selecciona una GPO primero.", "Información", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-        return
-    }
-    
+    if (-not $global:currentGPO) { return }
+
     $saveDialog = New-Object System.Windows.Forms.SaveFileDialog
     $saveDialog.Filter = "HTML files (*.html)|*.html"
     $saveDialog.FileName = "$($global:currentGPO.DisplayName).html"
     $saveDialog.Title = "Guardar reporte HTML"
-    
+
     if ($saveDialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         try {
-            Get-GPOReport -Name $global:currentGPO.DisplayName -ReportType Html -Path $saveDialog.FileName
+            Export-GPOtoHTML -GPO $global:currentGPO -Path $saveDialog.FileName
             [System.Windows.Forms.MessageBox]::Show("Reporte HTML exportado correctamente.", "Éxito", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         } catch {
             [System.Windows.Forms.MessageBox]::Show("Error al exportar: $($_.Exception.Message)", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
@@ -494,19 +515,16 @@ $buttonExportHTML.Add_Click({
 
 # Evento para exportar XML
 $buttonExportXML.Add_Click({
-    if (-not $global:currentGPO) {
-        [System.Windows.Forms.MessageBox]::Show("Por favor selecciona una GPO primero.", "Información", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-        return
-    }
-    
+    if (-not $global:currentGPO) { return }
+
     $saveDialog = New-Object System.Windows.Forms.SaveFileDialog
     $saveDialog.Filter = "XML files (*.xml)|*.xml"
     $saveDialog.FileName = "$($global:currentGPO.DisplayName).xml"
     $saveDialog.Title = "Guardar reporte XML"
-    
+
     if ($saveDialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         try {
-            Get-GPOReport -Name $global:currentGPO.DisplayName -ReportType Xml -Path $saveDialog.FileName
+            Export-GPOtoXML -GPO $global:currentGPO -Path $saveDialog.FileName
             [System.Windows.Forms.MessageBox]::Show("Reporte XML exportado correctamente.", "Éxito", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         } catch {
             [System.Windows.Forms.MessageBox]::Show("Error al exportar: $($_.Exception.Message)", "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
@@ -514,18 +532,121 @@ $buttonExportXML.Add_Click({
     }
 })
 
-# Evento para refrescar
-$buttonRefresh.Add_Click({
-    Load-GPOs
-    $searchBox.Clear()
-    $textBoxGeneral.Clear()
-    $textBoxComputer.Clear()
-    $textBoxUser.Clear()
-    $textBoxLinks.Clear()
-    $buttonExportHTML.Enabled = $false
-    $buttonExportXML.Enabled = $false
-    $global:currentGPO = $null
-})
+# Función para exportar a XML
+function Export-GPOtoXML {
+    param($GPO, $Path)
+
+    $xmlWriter = New-Object System.XML.XmlTextWriter($Path, [System.Text.Encoding]::UTF8)
+    $xmlWriter.Formatting = 'Indented'
+    $xmlWriter.WriteStartDocument()
+    $xmlWriter.WriteStartElement('GPOReport')
+
+    # Información General
+    $xmlWriter.WriteStartElement('General')
+    $xmlWriter.WriteElementString('DisplayName', $GPO.DisplayName)
+    $xmlWriter.WriteElementString('ID', $GPO.Id)
+    $xmlWriter.WriteElementString('Status', $GPO.GpoStatus)
+    $xmlWriter.WriteElementString('CreationTime', $GPO.CreationTime)
+    $xmlWriter.WriteElementString('ModificationTime', $GPO.ModificationTime)
+    $xmlWriter.WriteElementString('Description', $GPO.Description)
+    $xmlWriter.WriteEndElement() # General
+
+    # Configuraciones
+    $xmlWriter.WriteStartElement('Settings')
+    $xmlWriter.WriteStartElement('Computer')
+    Write-TreeViewNodesToXml -xmlWriter $xmlWriter -nodes $treeViewComputer.Nodes
+    $xmlWriter.WriteEndElement() # Computer
+    $xmlWriter.WriteStartElement('User')
+    Write-TreeViewNodesToXml -xmlWriter $xmlWriter -nodes $treeViewUser.Nodes
+    $xmlWriter.WriteEndElement() # User
+    $xmlWriter.WriteEndElement() # Settings
+
+    $xmlWriter.WriteEndElement() # GPOReport
+    $xmlWriter.WriteEndDocument()
+    $xmlWriter.Flush()
+    $xmlWriter.Close()
+}
+
+function Write-TreeViewNodesToXml {
+    param($xmlWriter, $nodes)
+
+    foreach ($node in $nodes) {
+        $xmlWriter.WriteStartElement('Policy')
+        $xmlWriter.WriteAttributeString('Name', $node.Text)
+        if ($node.Nodes.Count -gt 0) {
+            Write-TreeViewNodesToXml -xmlWriter $xmlWriter -nodes $node.Nodes
+        }
+        $xmlWriter.WriteEndElement() # Policy
+    }
+}
+
+# Función para exportar a HTML
+function Export-GPOtoHTML {
+    param($GPO, $Path)
+
+    $computerSettings = Convert-TreeViewToHtml -nodes $treeViewComputer.Nodes
+    $userSettings = Convert-TreeViewToHtml -nodes $treeViewUser.Nodes
+
+    $html = @"
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Reporte de GPO: $($GPO.DisplayName)</title>
+    <style>
+        body { font-family: Segoe UI, sans-serif; }
+        h1, h2 { color: #2E4053; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+        ul { list-style-type: none; }
+    </style>
+</head>
+<body>
+    <h1>Reporte de GPO: $($GPO.DisplayName)</h1>
+    <h2>Información General</h2>
+    <table>
+        <tr><th>Propiedad</th><th>Valor</th></tr>
+        <tr><td>Nombre</td><td>$($GPO.DisplayName)</td></tr>
+        <tr><td>ID (GUID)</td><td>$($GPO.Id)</td></tr>
+        <tr><td>Estado</td><td>$($GPO.GpoStatus)</td></tr>
+        <tr><td>Creado</td><td>$($GPO.CreationTime)</td></tr>
+        <tr><td>Modificado</td><td>$($GPO.ModificationTime)</td></tr>
+        <tr><td>Descripción</td><td>$($GPO.Description)</td></tr>
+    </table>
+
+    <h2>Configuraciones de Equipo</h2>
+    $computerSettings
+
+    <h2>Configuraciones de Usuario</h2>
+    $userSettings
+
+</body>
+</html>
+"@
+
+    $html | Out-File -FilePath $Path -Encoding UTF8
+}
+
+function Convert-TreeViewToHtml {
+    param($nodes)
+
+    if ($nodes.Count -eq 0) {
+        return "<p>(Ninguna)</p>"
+    }
+
+    $html = "<ul>"
+    foreach ($node in $nodes) {
+        $html += "<li>$($node.Text)"
+        if ($node.Nodes.Count -gt 0) {
+            $html += Convert-TreeViewToHtml -nodes $node.Nodes
+        }
+        $html += "</li>"
+    }
+    $html += "</ul>"
+
+    return $html
+}
+
 
 # Mostrar formulario
 $form.ShowDialog()
